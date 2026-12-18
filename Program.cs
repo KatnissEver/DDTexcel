@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text;
 using System.Text.RegularExpressions;
 using ClosedXML.Excel;
 using UglyToad.PdfPig;
@@ -10,14 +11,174 @@ using UglyToad.PdfPig.DocumentLayoutAnalysis.WordExtractor;
 
 record Voce(string Nome, decimal Subtotale);
 
-record Ddt(string Riferimento, List<Voce> Voci, decimal Totale)
+record Ddt(
+    string Riferimento,
+    List<Voce> Voci,
+    decimal Totale,
+    List<string> Avvisi)
 {
-    public decimal Somma => Voci.Sum(v => v.Subtotale);
+    public decimal Somma =>
+        Voci.Sum(v => v.Subtotale);
 
-    public bool Ok => Somma + Totale == 0m;
+    public bool Ok =>
+        Somma + Totale == 0m &&
+        Avvisi.Count == 0;
 }
 
-record Riga(string Testo, bool Grassetto);
+record Riga(string Testo);
+
+// ======================================================
+// GESTIONE LISTA SOCI
+// ======================================================
+
+static class ListaSoci
+{
+    // Normalizza i nominativi per il confronto.
+    public static string Normalizza(string testo)
+    {
+        testo = testo.Normalize(NormalizationForm.FormKC);
+
+        testo = testo
+            .Replace("’", "'")
+            .Replace("‘", "'")
+            .Replace("`", "'");
+
+        testo = Regex.Replace(testo, @"\s+", " ");
+
+        testo = Regex.Replace(
+            testo,
+            @"\s*'\s*",
+            "'");
+
+        return testo.Trim().ToUpperInvariant();
+    }
+
+    // Cerca il file nella cartella dell'eseguibile.
+    public static string TrovaFile()
+    {
+        string cartella = AppContext.BaseDirectory;
+
+        var file = Directory
+            .EnumerateFiles(cartella)
+            .Where(f =>
+                Path.GetFileNameWithoutExtension(f)
+                    .Equals(
+                        "lista_soci",
+                        StringComparison.OrdinalIgnoreCase))
+            .Where(f =>
+                new[] { ".txt", ".xlsx", ".csv", "" }
+                    .Contains(
+                        Path.GetExtension(f)
+                            .ToLowerInvariant()))
+            .ToList();
+
+        if (file.Count == 0)
+        {
+            throw new FileNotFoundException(
+                "File lista_soci non trovato.\n\n" +
+                "Inserire lista_soci.txt, lista_soci.xlsx " +
+                "oppure lista_soci.csv nella cartella:\n\n" +
+                cartella);
+        }
+
+        if (file.Count > 1)
+        {
+            throw new FormatException(
+                "Sono presenti più file lista_soci.\n\n" +
+                "Lasciare nella cartella un solo file.");
+        }
+
+        return file[0];
+    }
+
+    // Legge l'elenco dei soci.
+    public static List<string> Carica()
+    {
+        string percorso = TrovaFile();
+
+        string estensione =
+            Path.GetExtension(percorso)
+                .ToLowerInvariant();
+
+        var soci = new List<string>();
+
+        if (estensione == ".xlsx")
+        {
+            using var wb = new XLWorkbook(percorso);
+
+            var ws = wb.Worksheet(1);
+
+            foreach (var riga in ws.RowsUsed())
+            {
+                string nome = riga
+                    .Cell(1)
+                    .GetString()
+                    .Trim();
+
+                AggiungiNome(soci, nome);
+            }
+        }
+        else
+        {
+            foreach (string riga in File.ReadLines(percorso))
+            {
+                string nome = riga.Trim();
+
+                if (estensione == ".csv")
+                {
+                    nome = nome.Split(';')[0];
+                    nome = nome.Trim('"');
+                }
+
+                AggiungiNome(soci, nome);
+            }
+        }
+
+        // Elimina eventuali duplicati.
+        soci = soci
+            .GroupBy(Normalizza)
+            .Select(g => g.First())
+            .ToList();
+
+        if (soci.Count == 0)
+        {
+            throw new FormatException(
+                "Il file lista_soci non contiene nominativi.");
+        }
+
+        return soci;
+    }
+
+    static void AggiungiNome(
+        List<string> soci,
+        string nome)
+    {
+        nome = nome.Trim();
+
+        if (string.IsNullOrWhiteSpace(nome))
+            return;
+
+        string normalizzato = Normalizza(nome);
+
+        // Ignora eventuali intestazioni.
+        string[] intestazioni =
+        {
+            "NOME E COGNOME",
+            "COGNOME E NOME",
+            "NOMINATIVO",
+            "NOMINATIVI",
+            "SOCIO",
+            "SOCI",
+            "LISTA SOCI",
+            "ELENCO SOCI"
+        };
+
+        if (intestazioni.Contains(normalizzato))
+            return;
+
+        soci.Add(nome);
+    }
+}
 
 // ======================================================
 // ESTRAZIONE DATI DAL PDF
@@ -25,8 +186,11 @@ record Riga(string Testo, bool Grassetto);
 
 static class Estrazione
 {
-    // Ricostruisce le righe del PDF in ordine di lettura.
-    public static Ddt Leggi(string path)
+    // Ricostruisce le righe secondo la posizione
+    // delle parole nelle pagine del PDF.
+    public static Ddt Leggi(
+        string path,
+        List<string> soci)
     {
         using var pdf = PdfDocument.Open(path);
 
@@ -35,51 +199,41 @@ static class Estrazione
         foreach (var pagina in pdf.GetPages())
         {
             var parole = pagina
-                .GetWords(NearestNeighbourWordExtractor.Instance)
-                .OrderByDescending(w => w.BoundingBox.Bottom)
+                .GetWords(
+                    NearestNeighbourWordExtractor.Instance)
+                .OrderByDescending(
+                    w => w.BoundingBox.Bottom)
                 .ToList();
 
             while (parole.Count > 0)
             {
-                var y = parole[0].BoundingBox.Bottom;
+                var y = parole[0]
+                    .BoundingBox.Bottom;
 
                 var gruppo = parole
                     .Where(w =>
-                        Math.Abs(w.BoundingBox.Bottom - y) <= 3)
-                    .OrderBy(w => w.BoundingBox.Left)
+                        Math.Abs(
+                            w.BoundingBox.Bottom - y) <= 3)
+                    .OrderBy(w =>
+                        w.BoundingBox.Left)
                     .ToList();
 
                 foreach (var w in gruppo)
                     parole.Remove(w);
 
                 string testo = string.Join(
-                    " ", gruppo.Select(w => w.Text));
+                    " ",
+                    gruppo.Select(w => w.Text));
 
-                var lettere = gruppo
-                    .SelectMany(w => w.Letters)
-                    .ToList();
-
-                // Riconoscimento del grassetto.
-                int lettereGrassetto = lettere.Count(l =>
-                    Regex.IsMatch(
-                        l.FontName ?? "",
-                        "bold|black|demi|heavy",
-                        RegexOptions.IgnoreCase));
-
-                bool grassetto =
-                    lettere.Count > 0 &&
-                    lettereGrassetto >= lettere.Count * 0.8;
-
-                righe.Add(new Riga(testo, grassetto));
+                righe.Add(new Riga(testo));
             }
         }
 
-        return Analizza(righe);
+        return Analizza(righe, soci);
     }
 
-    // Riconosce la parola Subtotale anche se contiene
-    // spazi anomali tra le lettere.
-    private static bool IsSubtotale(string testo)
+    // Riconosce la parola Subtotale.
+    static bool IsSubtotale(string testo)
     {
         return Regex.IsMatch(
             testo.Trim(),
@@ -87,8 +241,8 @@ static class Estrazione
             RegexOptions.IgnoreCase);
     }
 
-    // Estrae l'importo presente a destra della riga.
-    private static decimal LeggiImporto(string testo)
+    // Estrae l'importo a destra della riga.
+    static decimal LeggiImporto(string testo)
     {
         var m = Regex.Match(
             testo,
@@ -97,7 +251,8 @@ static class Estrazione
         if (!m.Success)
         {
             throw new FormatException(
-                "Importo non riconosciuto: " + testo);
+                "Importo non riconosciuto:\n" +
+                testo);
         }
 
         return Math.Abs(decimal.Parse(
@@ -105,58 +260,33 @@ static class Estrazione
             CultureInfo.GetCultureInfo("it-IT")));
     }
 
-    // Verifica se una riga contiene un nominativo.
-    private static bool IsNominativo(Riga riga)
-    {
-        string t = riga.Testo.Trim();
-
-        if (!riga.Grassetto)
-            return false;
-
-        // Esclude le intestazioni interamente maiuscole.
-        if (t.Equals(t.ToUpperInvariant()))
-            return false;
-
-        // Ammette nomi composti, apostrofi e trattini.
-        if (!Regex.IsMatch(
-            t,
-            @"^[\p{L}]+(?:[ '\-’][\p{L}]+){1,7}$"))
-        {
-            return false;
-        }
-
-        // Esclude le intestazioni del documento.
-        if (Regex.IsMatch(
-            t,
-            @"^(Documento di trasporto|Data ordine|Firma |Metodo di invio|Totale generale|Quantità|Descrizione|Subtotale)",
-            RegexOptions.IgnoreCase))
-        {
-            return false;
-        }
-
-        return true;
-    }
-
     // ==================================================
-    // ANALISI DELLE RIGHE
+    // ANALISI DEL DOCUMENTO
     // ==================================================
 
-    public static Ddt Analizza(List<Riga> righe)
+    public static Ddt Analizza(
+        List<Riga> righe,
+        List<string> soci)
     {
-        // 1. Estrazione del riferimento spedizione.
+        var avvisi = new List<string>();
+
+        // Estrazione del riferimento spedizione.
+        string testoCompleto = string.Join(
+            "\n",
+            righe.Select(r => r.Testo));
+
         var riferimento = Regex.Match(
-            string.Join("\n", righe.Select(r => r.Testo)),
+            testoCompleto,
             @"Rif\.?\s*spedizione\s*:\s*(DDT[\w/\-]+)",
             RegexOptions.IgnoreCase);
 
         if (!riferimento.Success)
         {
             throw new FormatException(
-                "Riferimento spedizione non trovato. " +
-                "Verificare il formato del PDF.");
+                "Riferimento spedizione non trovato.");
         }
 
-        // 2. Individuazione dell'inizio della tabella.
+        // Individua l'inizio della tabella.
         int inizioTabella = righe.FindIndex(r =>
             r.Testo.Contains(
                 "Descrizione",
@@ -168,7 +298,7 @@ static class Estrazione
                 "Intestazione della tabella non trovata.");
         }
 
-        // 3. Individuazione di TUTTI i subtotali.
+        // Individua tutte le righe Subtotale.
         var indiciSubtotali = new List<int>();
 
         for (int i = inizioTabella + 1;
@@ -176,100 +306,117 @@ static class Estrazione
              i++)
         {
             if (IsSubtotale(righe[i].Testo))
-            {
                 indiciSubtotali.Add(i);
-            }
         }
 
         if (indiciSubtotali.Count < 2)
         {
             throw new FormatException(
-                "Numero di subtotali insufficiente.");
+                "Subtotali insufficienti nel documento.");
         }
 
-        // ==============================================
-        // MODIFICA PRINCIPALE
-        //
-        // L'ULTIMO SUBTOTALE DEL DOCUMENTO
-        // È SEMPRE IL TOTALE GENERALE.
-        //
-        // Viene separato prima di cercare i nominativi.
-        // ==============================================
-
-        int indiceTotaleGenerale =
+        // L'ultimo subtotale è il totale generale.
+        int indiceTotale =
             indiciSubtotali.Last();
 
-        decimal totaleGenerale = LeggiImporto(
-            righe[indiceTotaleGenerale].Testo);
+        decimal totaleGenerale =
+            LeggiImporto(
+                righe[indiceTotale].Testo);
 
-        // Rimuove l'ultimo subtotale dalla lista.
-        // Non verrà associato ad alcun nominativo.
+        // Esclude l'ultimo subtotale
+        // dall'associazione ai soci.
         indiciSubtotali.RemoveAt(
             indiciSubtotali.Count - 1);
 
-        // 4. Elaborazione dei subtotali individuali.
+        // Prepara un dizionario dei nominativi.
+        var dizionarioSoci = soci
+            .ToDictionary(
+                s => ListaSoci.Normalizza(s),
+                s => s);
+
         var voci = new List<Voce>();
 
         int inizioBlocco = inizioTabella + 1;
+        int numeroBlocco = 0;
 
-        foreach (int indiceSubtotale in indiciSubtotali)
+        // Analizza ogni subtotale individuale.
+        foreach (int indiceSubtotale
+                 in indiciSubtotali)
         {
-            var candidati = new List<string>();
-
-            // Cerca il nominativo tra il subtotale
-            // precedente e quello corrente.
-            for (int i = inizioBlocco;
-                 i < indiceSubtotale;
-                 i++)
-            {
-                if (IsNominativo(righe[i]))
-                {
-                    candidati.Add(
-                        righe[i].Testo.Trim());
-                }
-            }
-
-            // Controllo nominativo mancante.
-            if (candidati.Count == 0)
-            {
-                throw new FormatException(
-                    $"Nominativo non riconosciuto per " +
-                    $"il subtotale n. {voci.Count + 1}.\n\n" +
-                    $"Riga: {righe[indiceSubtotale].Testo}");
-            }
-
-            // Controllo nominativi multipli.
-            if (candidati.Count > 1)
-            {
-                throw new FormatException(
-                    "Più nominativi trovati per lo stesso " +
-                    "subtotale:\n\n" +
-                    string.Join("\n", candidati));
-            }
-
-            string nome = candidati[0];
+            numeroBlocco++;
 
             decimal importo = LeggiImporto(
                 righe[indiceSubtotale].Testo);
 
-            // Il subtotale individuale è sempre negativo.
-            voci.Add(new Voce(nome, -importo));
+            var candidati = new HashSet<string>();
 
-            // Passa al blocco successivo.
-            inizioBlocco = indiceSubtotale + 1;
+            // Cerca i soci nelle righe comprese
+            // tra il subtotale precedente
+            // e quello corrente.
+            for (int i = inizioBlocco;
+                 i < indiceSubtotale;
+                 i++)
+            {
+                string testo =
+                    ListaSoci.Normalizza(
+                        righe[i].Testo);
+
+                // Confronto dell'intera riga
+                // con il nominativo del socio.
+                if (dizionarioSoci.TryGetValue(
+                    testo,
+                    out string? socio))
+                {
+                    candidati.Add(socio);
+                }
+            }
+
+            // Un solo socio riconosciuto.
+            if (candidati.Count == 1)
+            {
+                string nome = candidati.First();
+
+                voci.Add(
+                    new Voce(nome, -importo));
+            }
+
+            // Nessun socio riconosciuto.
+            else if (candidati.Count == 0)
+            {
+                avvisi.Add(
+                    $"Blocco {numeroBlocco}: " +
+                    $"socio non riconosciuto. " +
+                    $"Importo {importo:N2} €.");
+            }
+
+            // Più soci nello stesso blocco.
+            else
+            {
+                avvisi.Add(
+                    $"Blocco {numeroBlocco}: " +
+                    $"più soci riconosciuti: " +
+                    string.Join(", ", candidati) +
+                    $". Importo {importo:N2} €.");
+            }
+
+            inizioBlocco =
+                indiceSubtotale + 1;
         }
 
-        // 5. Controlli finali.
         if (voci.Count == 0)
         {
             throw new FormatException(
-                "Nessun nominativo trovato.");
+                "Nessun socio della lista è stato " +
+                "riconosciuto nel PDF.\n\n" +
+                "Verificare la corrispondenza " +
+                "dei nominativi.");
         }
 
         return new Ddt(
             riferimento.Groups[1].Value,
             voci,
-            totaleGenerale);
+            totaleGenerale,
+            avvisi);
     }
 }
 
@@ -279,21 +426,27 @@ static class Estrazione
 
 static class Excel
 {
-    public static void Salva(Ddt d, string path)
+    public static void Salva(
+        Ddt d,
+        string path)
     {
         using var wb = new XLWorkbook();
 
-        var ws = wb.AddWorksheet("Riepilogo DDT");
+        var ws = wb.AddWorksheet(
+            "Riepilogo DDT");
 
-        // Riferimento spedizione.
-        ws.Cell("A1").Value = "Rif. spedizione";
-        ws.Cell("B1").Value = d.Riferimento;
+        ws.Cell("A1").Value =
+            "Rif. spedizione";
 
-        // Intestazioni.
-        ws.Cell("A3").Value = "Nome e cognome";
-        ws.Cell("B3").Value = "Subtotale";
+        ws.Cell("B1").Value =
+            d.Riferimento;
 
-        // Formattazione intestazioni.
+        ws.Cell("A3").Value =
+            "Nome e cognome";
+
+        ws.Cell("B3").Value =
+            "Subtotale";
+
         foreach (var range in new[]
         {
             ws.Range("A1:B1"),
@@ -309,7 +462,7 @@ static class Excel
             range.Style.Font.Bold = true;
         }
 
-        // Inserimento dei nominativi.
+        // Inserimento dei soci e degli importi.
         int i = 4;
 
         foreach (var v in d.Voci)
@@ -317,7 +470,6 @@ static class Excel
             ws.Cell(i, 1).Value = v.Nome;
             ws.Cell(i, 2).Value = v.Subtotale;
 
-            // Colore alternato delle righe.
             if (i % 2 == 0)
             {
                 ws.Range(i, 1, i, 2)
@@ -328,11 +480,11 @@ static class Excel
             i++;
         }
 
-        // Riepilogo finale.
         int s = i + 1;
 
-        // Somma automatica dei subtotali negativi.
-        ws.Cell(s, 1).Value = "Somma subtotali";
+        // Somma dei subtotali negativi.
+        ws.Cell(s, 1).Value =
+            "Somma subtotali";
 
         ws.Cell(s, 2).FormulaA1 =
             $"SUM(B4:B{i - 1})";
@@ -345,20 +497,28 @@ static class Excel
             d.Totale;
 
         // Controllo automatico.
-        ws.Cell(s + 2, 1).Value = "Controllo";
+        ws.Cell(s + 2, 1).Value =
+            "Controllo";
+
+        // Numero di anomalie riscontrate.
+        ws.Cell(s + 3, 1).Value =
+            "Anomalie rilevate";
+
+        ws.Cell(s + 3, 2).Value =
+            d.Avvisi.Count;
 
         ws.Cell(s + 2, 2).FormulaA1 =
-            $"IF(ROUND(B{s}+B{s + 1},2)=0,\"OK\",\"NON OK\")";
+            $"IF(AND(ROUND(B{s}+B{s + 1},2)=0," +
+            $"B{s + 3}=0),\"OK\",\"NON OK\")";
 
-        // Formattazione riepilogo.
-        ws.Range(s, 1, s + 2, 2)
+        ws.Range(s, 1, s + 3, 2)
             .Style.Font.Bold = true;
 
         ws.Range(4, 2, s + 1, 2)
             .Style.NumberFormat.Format =
             "#,##0.00;-#,##0.00;0.00";
 
-        // Formattazione condizionale.
+        // Colore automatico del controllo.
         var c = ws.Cell(s + 2, 2);
 
         c.AddConditionalFormat()
@@ -371,14 +531,38 @@ static class Excel
             .Fill.SetBackgroundColor(
                 XLColor.LightPink);
 
-        // Dimensioni delle colonne.
         ws.Column(1).Width = 38;
         ws.Column(2).Width = 25;
 
-        // Blocca le intestazioni.
         ws.SheetView.FreezeRows(3);
 
-        // Salvataggio.
+        // Foglio aggiuntivo per eventuali anomalie.
+        if (d.Avvisi.Count > 0)
+        {
+            var anomalie = wb.AddWorksheet(
+                "Anomalie");
+
+            anomalie.Cell(1, 1).Value =
+                "Problemi riscontrati";
+
+            anomalie.Cell(1, 1)
+                .Style.Font.Bold = true;
+
+            int riga = 2;
+
+            foreach (string avviso in d.Avvisi)
+            {
+                anomalie.Cell(riga, 1).Value =
+                    avviso;
+
+                riga++;
+            }
+
+            anomalie.Column(1).Width = 100;
+            anomalie.Column(1)
+                .Style.Alignment.WrapText = true;
+        }
+
         wb.SaveAs(path);
     }
 }
@@ -400,6 +584,12 @@ class Finestra : Form
         Text = "Salva Excel",
         AutoSize = true,
         Enabled = false
+    };
+
+    readonly Button verificaSoci = new()
+    {
+        Text = "Verifica lista soci",
+        AutoSize = true
     };
 
     readonly Label stato = new()
@@ -434,7 +624,6 @@ class Finestra : Form
     Ddt? dati;
     string? percorso;
 
-    // Formato numerico italiano.
     static string F(decimal v)
     {
         return v.ToString(
@@ -443,12 +632,12 @@ class Finestra : Form
     }
 
     // ==================================================
-    // COSTRUZIONE DELLA FINESTRA
+    // COSTRUZIONE FINESTRA
     // ==================================================
 
     public Finestra()
     {
-        Text = "DDT Excel — Portatile v2.0";
+        Text = "DDT Excel — Portatile v3.0";
 
         Size = new Size(850, 650);
 
@@ -468,18 +657,21 @@ class Finestra : Form
         };
 
         layout.RowStyles.Add(
-            new RowStyle(SizeType.Absolute, 50));
+            new RowStyle(
+                SizeType.Absolute, 50));
 
         layout.RowStyles.Add(
-            new RowStyle(SizeType.Absolute, 60));
+            new RowStyle(
+                SizeType.Absolute, 85));
 
         layout.RowStyles.Add(
-            new RowStyle(SizeType.Percent, 100));
+            new RowStyle(
+                SizeType.Percent, 100));
 
         layout.RowStyles.Add(
-            new RowStyle(SizeType.Absolute, 40));
+            new RowStyle(
+                SizeType.Absolute, 40));
 
-        // Barra dei pulsanti.
         var barra = new FlowLayoutPanel
         {
             Dock = DockStyle.Fill
@@ -487,6 +679,7 @@ class Finestra : Form
 
         barra.Controls.Add(carica);
         barra.Controls.Add(salva);
+        barra.Controls.Add(verificaSoci);
 
         layout.Controls.Add(barra, 0, 0);
         layout.Controls.Add(riepilogo, 0, 1);
@@ -495,7 +688,6 @@ class Finestra : Form
 
         Controls.Add(layout);
 
-        // Colonne della tabella.
         griglia.Columns.Add(
             "nome",
             "Nome e cognome");
@@ -511,12 +703,48 @@ class Finestra : Form
         griglia.AlternatingRowsDefaultCellStyle
             .BackColor = Color.AliceBlue;
 
-        // Eventi dei pulsanti.
         carica.Click += async (_, _) =>
             await Carica();
 
         salva.Click += (_, _) =>
             Salva();
+
+        verificaSoci.Click += (_, _) =>
+            VerificaListaSoci();
+    }
+
+    // ==================================================
+    // VERIFICA LISTA SOCI
+    // ==================================================
+
+    void VerificaListaSoci()
+    {
+        try
+        {
+            string file =
+                ListaSoci.TrovaFile();
+
+            var soci =
+                ListaSoci.Carica();
+
+            MessageBox.Show(
+                this,
+                $"File: {Path.GetFileName(file)}\n\n" +
+                $"Soci caricati: {soci.Count}\n\n" +
+                $"Cartella:\n{AppContext.BaseDirectory}",
+                "Lista soci",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Information);
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(
+                this,
+                ex.Message,
+                "Errore lista soci",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Error);
+        }
     }
 
     // ==================================================
@@ -525,6 +753,25 @@ class Finestra : Form
 
     async Task Carica()
     {
+        List<string> soci;
+
+        // Carica la lista soci ad ogni elaborazione.
+        try
+        {
+            soci = ListaSoci.Carica();
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(
+                this,
+                ex.Message,
+                "Errore lista soci",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Error);
+
+            return;
+        }
+
         using var dialogo = new OpenFileDialog
         {
             Filter =
@@ -549,19 +796,21 @@ class Finestra : Form
         riepilogo.Text = "Elaborazione...";
         riepilogo.ForeColor = Color.Black;
 
-        stato.Text = "Lettura PDF in corso...";
+        stato.Text =
+            $"Lista soci caricata: {soci.Count} soci. " +
+            "Lettura PDF in corso...";
 
         percorso = dialogo.FileName;
 
         try
         {
-            // Elaborazione senza bloccare la finestra.
             var d = await Task.Run(() =>
-                Estrazione.Leggi(dialogo.FileName));
+                Estrazione.Leggi(
+                    dialogo.FileName,
+                    soci));
 
             dati = d;
 
-            // Visualizzazione dei nominativi.
             foreach (var v in d.Voci)
             {
                 griglia.Rows.Add(
@@ -569,12 +818,11 @@ class Finestra : Form
                     F(v.Subtotale));
             }
 
-            // Visualizzazione del riepilogo.
             riepilogo.Text =
-                $"{d.Riferimento}  |  " +
-                $"{d.Voci.Count} nominativi\n" +
+                $"{d.Riferimento} | " +
+                $"{d.Voci.Count} ordini riconosciuti\n" +
                 $"Somma: {F(d.Somma)} €   " +
-                $"Totale: {F(d.Totale)} €   " +
+                $"Totale: {F(d.Totale)} €\n" +
                 $"Controllo: {(d.Ok ? "OK" : "NON OK")}";
 
             riepilogo.ForeColor =
@@ -583,24 +831,38 @@ class Finestra : Form
                 : Color.DarkRed;
 
             stato.Text =
-                "Elaborazione completata: " +
-                Path.GetFileName(percorso);
+                $"Elaborazione completata. " +
+                $"Anomalie: {d.Avvisi.Count}.";
 
             salva.Enabled = true;
+
+            if (d.Avvisi.Count > 0)
+            {
+                MessageBox.Show(
+                    this,
+                    string.Join(
+                        "\n\n",
+                        d.Avvisi),
+                    "Anomalie rilevate",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Warning);
+            }
         }
         catch (Exception ex)
         {
             riepilogo.Text =
                 "Documento non elaborato";
 
-            riepilogo.ForeColor = Color.DarkRed;
+            riepilogo.ForeColor =
+                Color.DarkRed;
 
-            stato.Text = "Errore di lettura";
+            stato.Text =
+                "Errore di lettura";
 
             MessageBox.Show(
                 this,
                 ex.Message,
-                "Errore di elaborazione",
+                "Errore",
                 MessageBoxButtons.OK,
                 MessageBoxIcon.Error);
         }
@@ -619,12 +881,11 @@ class Finestra : Form
         if (dati == null)
             return;
 
-        // Richiede conferma se la quadratura è errata.
         if (!dati.Ok)
         {
             var conferma = MessageBox.Show(
                 this,
-                "Quadratura NON OK.\n\n" +
+                "Controllo NON OK.\n\n" +
                 "Esportare comunque?",
                 "Attenzione",
                 MessageBoxButtons.YesNo,
@@ -634,10 +895,10 @@ class Finestra : Form
                 return;
         }
 
-        // Propone il nome basato sul riferimento DDT.
         using var dialogo = new SaveFileDialog
         {
-            Filter = "Excel (*.xlsx)|*.xlsx",
+            Filter =
+                "Excel (*.xlsx)|*.xlsx",
 
             DefaultExt = "xlsx",
 
@@ -690,7 +951,7 @@ class Finestra : Form
 }
 
 // ======================================================
-// AVVIO DELL'APPLICAZIONE
+// AVVIO APPLICAZIONE
 // ======================================================
 
 static class Program

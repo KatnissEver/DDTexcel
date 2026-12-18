@@ -1,16 +1,23 @@
 name: Compila DDT Excel portatile
+
 on:
   workflow_dispatch:
+  push:
+
 jobs:
   build:
     runs-on: windows-latest
+
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '10.0.x'
+
       - name: Compila eseguibile autonomo
         run: dotnet publish DDT_Excel.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugType=None -p:DebugSymbols=false -o output
+
       - uses: actions/upload-artifact@v4
         with:
           name: DDT_Excel_Portatile

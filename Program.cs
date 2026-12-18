@@ -31,16 +31,23 @@ static class Estrazione {
         var riferimento = Regex.Match(string.Join("\n",righe.Select(r=>r.Testo)), @"Rif\.?\s*spedizione\s*:\s*(DDT[\w/\-]+)", RegexOptions.IgnoreCase);
         if(!riferimento.Success) throw new FormatException("Riferimento spedizione non trovato. Verificare che il PDF sia testuale e del formato previsto.");
         bool tabella=false, finale=false; string? nome=null; decimal? totale=null; var voci=new List<Voce>();
-        foreach(var r in righe) {
+        for(int indice=0; indice<righe.Count; indice++) {
+            var r=righe[indice];
             string t=r.Testo.Trim();
             if(!tabella) { if(t.Contains("Descrizione",StringComparison.OrdinalIgnoreCase) && t.Contains("Quantità",StringComparison.OrdinalIgnoreCase)) tabella=true; continue; }
-            if(t.Equals("TOTALE GENERALE",StringComparison.OrdinalIgnoreCase)) { if(nome!=null) throw new FormatException("Subtotale mancante: "+nome); finale=true; continue; }
+            if(Regex.IsMatch(t, @"^T\s*O\s*T\s*A\s*L\s*E\s*G\s*E\s*N\s*E\s*R\s*A\s*L\s*E\b", RegexOptions.IgnoreCase)) { if(nome!=null) throw new FormatException("Subtotale mancante: "+nome); finale=true; continue; }
             if(t.StartsWith("Subtotale",StringComparison.OrdinalIgnoreCase)) {
                 var m=Regex.Match(t,@"(-?\d[\d.]*,\d{2})\s*(?:€)?\s*$");
                 if(!m.Success) throw new FormatException("Importo non riconosciuto: "+t);
                 var valore=Math.Abs(decimal.Parse(m.Groups[1].Value,CultureInfo.GetCultureInfo("it-IT")));
                 if(finale) { totale=valore; break; }
-                if(nome==null) throw new FormatException("Subtotale senza nominativo.");
+                // Se il titolo finale non è stato riconosciuto, accetta soltanto
+                // l'ultimo subtotale senza nome, dopo tutti i nominativi.
+                if(nome==null) {
+                    bool altriSubtotali = righe.Skip(indice+1).Any(x => x.Testo.TrimStart().StartsWith("Subtotale", StringComparison.OrdinalIgnoreCase));
+                    if(voci.Count>0 && !altriSubtotali) { totale=valore; break; }
+                    throw new FormatException("Subtotale senza nominativo prima della fine del documento.");
+                }
                 voci.Add(new Voce(nome,-valore)); nome=null; continue;
             }
             if(finale) continue;

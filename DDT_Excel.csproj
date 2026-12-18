@@ -1,0 +1,8 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType><TargetFramework>net10.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable>
+    <AssemblyName>DDT_Excel</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup><PackageReference Include="PdfPig" Version="0.1.*"/><PackageReference Include="ClosedXML" Version="0.104.2"/></ItemGroup>
+</Project>
